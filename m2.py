@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Pywikibot script for Swahili Wikipedia maintenance and citation-language detection."""
+# -*- coding: utf-8 -*-
+
+"""
+Citation Language Bot v1.1.0
+Swahili Wikipedia
+
+Detects citation languages and adds missing |lang= parameters.
+Uncertain results are sent to a manual review queue.
+"""
 
 from __future__ import annotations
 
@@ -8,9 +16,7 @@ import re
 import json
 import time
 import hashlib
-import base64
 from pathlib import Path
-from typing import List, Tuple, Optional
 
 import pywikibot
 import requests
@@ -18,62 +24,50 @@ import mwparserfromhell
 
 from bs4 import BeautifulSoup
 from langdetect import detect, DetectorFactory
-from pywikibot.exceptions import NoPageError, IsRedirectPageError
 
 DetectorFactory.seed = 0
 
 
 # ============================================================
-# MAINTENANCE CONFIGURATION
+# CONFIGURATION
 # ============================================================
+
+VERSION = "1.1.0"
 
 SITE_CODE = "sw"
 FAMILY = "wikipedia"
 
-REPORT_PAGE = "Maalum:MarejeoMadogo"
+USERNAME = os.getenv("WIKI_USERNAME", "Gayle-Bot")
+PASSWORD = os.getenv("WIKI_PASSWORD")
 
 DRY_RUN = False
+
 LIMIT = 50
 
-EDIT_SUMMARY_PREFIX = "Bot: "
+EDIT_SUMMARY = (
+    f"v{VERSION} Bot added citation language"
+)
 
-MAREJEO_TEMPLATE = "{{Marejeo}}"
-NO_SOURCES_TEMPLATE = "{{Kigezo:Vyanzo}}"
-NO_SOURCES_TEMPLATES = ["Kigezo:Vyanzo"]
-
-TANBIHI_HEADING = "Tanbihi"
-MAREJEO_HEADING = "Marejeo"
-VYANZO_HEADING = "Vyanzo"
-
-ADD_IMAGE_FROM_WIKIDATA = False
-ADD_REFERENCE_FROM_WIKIDATA = False
-
-
-# ============================================================
-# CITATION-LANGUAGE CONFIGURATION
-# ============================================================
-
-CITATION_BOT_VERSION = "1.0.0"
-
-LANGUAGE_REVIEW_PAGE = (
+REVIEW_PAGE = (
     "Mtumiaji:Gayle-Bot/Ukaguzi wa lugha ya marejeo"
 )
 
-LANGUAGE_QUEUE_FILE = Path(
-    "citation_language_queue.json"
-)
+QUEUE_FILE = Path("citation_language_queue.json")
 
 MAX_REVIEW_ARTICLES = 100
 
-AUTO_EDIT_THRESHOLD = 70
+AUTO_THRESHOLD = 70
 REVIEW_THRESHOLD = 50
 
 REQUEST_TIMEOUT = 15
 
-USER_AGENT = "Gayle-Bot Citation Language Maintenance/1.0.0"
+USER_AGENT = "Gayle-Bot Citation Language Bot/1.1.0"
 
 
-# English citation templates
+# ============================================================
+# CITATION TEMPLATES
+# ============================================================
+
 ENGLISH_TEMPLATES = [
     "Cite arXiv",
     "Cite AV media",
@@ -105,22 +99,23 @@ ENGLISH_TEMPLATES = [
     "Cite web",
 ]
 
-
-# Swahili citation templates
 SWAHILI_TEMPLATES = [
     "Rejea tovuti",
     "Rejea habari",
     "Rejea jarida",
 ]
 
+SUPPORTED_TEMPLATES = {
+    re.sub(r"\s+", " ", name).strip().casefold()
+    for name in ENGLISH_TEMPLATES + SWAHILI_TEMPLATES
+}
 
-SUPPORTED_CITATION_TEMPLATES = (
-    ENGLISH_TEMPLATES + SWAHILI_TEMPLATES
-)
 
+# ============================================================
+# LANGUAGE DETECTION WEIGHTS
+# ============================================================
 
-# Weighted language-detection methods
-LANGUAGE_WEIGHTS = {
+WEIGHTS = {
     "cld3": 35,
     "langdetect": 25,
     "html": 20,
@@ -129,246 +124,13 @@ LANGUAGE_WEIGHTS = {
 }
 
 
-# ============================================================
-# EXISTING MAINTENANCE FUNCTIONS
-# ============================================================
-
-HEADING_RE = re.compile(
-    r"^(={2,6})\s*(.*?)\s*\1\s*$",
-    re.MULTILINE
-)
-
-
-def normalize_heading_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip())
-
-
-def section_titles(wikitext: str) -> List[str]:
-    titles = []
-
-    for match in HEADING_RE.finditer(wikitext):
-        titles.append(
-            normalize_heading_text(match.group(2))
-        )
-
-    return titles
-
-
-def has_section(wikitext: str, title: str) -> bool:
-
-    target = normalize_heading_text(title).casefold()
-
-    return any(
-        section.casefold() == target
-        for section in section_titles(wikitext)
-    )
-
-
-def count_refs(wikitext: str) -> int:
-
-    return len(
-        re.findall(
-            r"<ref\b[^>]*?>",
-            wikitext,
-            flags=re.IGNORECASE
-        )
-    )
-
-
-def has_image_markup(wikitext: str) -> bool:
-
-    return bool(
-        re.search(
-            r"\[\[(?:File|Image):",
-            wikitext,
-            flags=re.IGNORECASE
-        )
-    )
-
-
-def top_no_sources_present(wikitext: str) -> bool:
-
-    first_chunk = wikitext[:500]
-
-    for template in NO_SOURCES_TEMPLATES:
-
-        if re.search(
-            r"{{\s*" + re.escape(template) + r"\b",
-            first_chunk,
-            flags=re.IGNORECASE
-        ):
-            return True
-
-    return False
-
-
-def remove_existing_no_sources_templates(wikitext: str) -> str:
-
-    for template in NO_SOURCES_TEMPLATES:
-
-        pattern = re.compile(
-            r"{{\s*" + re.escape(template) + r"\b[^}]*}}\n?",
-            re.IGNORECASE
-        )
-
-        wikitext = pattern.sub("", wikitext)
-
-    return wikitext.lstrip()
-
-
-def rename_tanbihi_to_marejeo(
-    wikitext: str
-) -> Tuple[str, bool]:
-
-    changed = False
-
-    def replace_heading(match):
-
-        nonlocal changed
-
-        level = match.group(1)
-
-        title = normalize_heading_text(
-            match.group(2)
-        )
-
-        if title.casefold() == TANBIHI_HEADING.casefold():
-
-            changed = True
-
-            return (
-                f"{level} "
-                f"{MAREJEO_HEADING} "
-                f"{level}"
-            )
-
-        return match.group(0)
-
-    new_text = HEADING_RE.sub(
-        replace_heading,
-        wikitext
-    )
-
-    return new_text, changed
-
-
-def add_marejeo_section_if_needed(
-    wikitext: str
-) -> Tuple[str, bool]:
-
-    if (
-        has_section(wikitext, MAREJEO_HEADING)
-        or has_section(wikitext, VYANZO_HEADING)
-        or has_section(wikitext, TANBIHI_HEADING)
-    ):
-        return wikitext, False
-
-    if count_refs(wikitext) == 0:
-        return wikitext, False
-
-    addition = (
-        f"\n\n== {MAREJEO_HEADING} ==\n"
-        f"{MAREJEO_TEMPLATE}\n"
-    )
-
-    return wikitext.rstrip() + addition, True
-
-
-def add_no_sources_template_at_top(
-    wikitext: str
-) -> Tuple[str, bool]:
-
-    if (
-        has_section(wikitext, MAREJEO_HEADING)
-        or has_section(wikitext, VYANZO_HEADING)
-        or has_section(wikitext, TANBHI_HEADING)
-    ):
-        return wikitext, False
-
-    if top_no_sources_present(wikitext):
-        return wikitext, False
-
-    cleaned = remove_existing_no_sources_templates(
-        wikitext
-    )
-
-    return f"{NO_SOURCES_TEMPLATE}\n\n{cleaned}", True
-
-
-def get_wikidata_item(page):
-
-    try:
-
-        item = pywikibot.ItemPage.fromPage(page)
-
-        item.get()
-
-        return item
-
-    except Exception:
-
-        return None
-
-
-def add_image_from_wikidata(
-    wikitext: str,
-    item
-) -> Tuple[str, bool]:
-
-    if not item or has_image_markup(wikitext):
-        return wikitext, False
-
-    try:
-
-        claims = item.claims.get("P18")
-
-        if not claims:
-            return wikitext, False
-
-        for claim in claims:
-
-            target = claim.getTarget()
-
-            if isinstance(target, str) and target.strip():
-
-                filename = target.strip()
-
-                insertion = (
-                    f"[[File:{filename}|thumb|upright=1.1]]"
-                    "\n\n"
-                )
-
-                return insertion + wikitext.lstrip(), True
-
-    except Exception:
-
-        return wikitext, False
-
-    return wikitext, False
-
-
-def add_reference_from_wikidata(
-    wikitext: str,
-    item
-) -> Tuple[str, bool]:
-
-    return wikitext, False
-
-
-# ============================================================
-# LANGUAGE DETECTION
-# ============================================================
-
-def normalize_language(language: Optional[str]):
+def normalize_language(language):
 
     if not language:
         return None
 
     language = language.strip().lower()
-
-    language = language.replace("_", "-")
-
-    language = language.split("-")[0]
+    language = language.replace("_", "-").split("-")[0]
 
     aliases = {
         "iw": "he",
@@ -379,7 +141,7 @@ def normalize_language(language: Optional[str]):
     return aliases.get(language, language)
 
 
-def detect_cld3(text: str):
+def detect_cld3(text):
 
     try:
 
@@ -395,22 +157,19 @@ def detect_cld3(text: str):
         if result.is_reliable:
             return normalize_language(result.language)
 
-    except Exception:
-        pass
+    except Exception as error:
+
+        print(f"[CLD3] {error}")
 
     return None
 
 
-def detect_langdetect(text: str):
+def detect_langdetect(text):
 
     try:
-
-        return normalize_language(
-            detect(text)
-        )
+        return normalize_language(detect(text))
 
     except Exception:
-
         return None
 
 
@@ -419,31 +178,22 @@ def detect_html_language(soup):
     html = soup.find("html")
 
     if html:
-
-        language = html.get("lang")
-
-        if language:
-            return normalize_language(language)
+        return normalize_language(html.get("lang"))
 
     return None
 
 
 def detect_http_language(response):
 
-    language = response.headers.get(
-        "Content-Language"
-    )
+    language = response.headers.get("Content-Language")
 
     if language:
-
-        return normalize_language(
-            language.split(",")[0].strip()
-        )
+        return normalize_language(language.split(",")[0])
 
     return None
 
 
-def detect_script_language(text: str):
+def detect_script_language(text):
 
     if re.search(r"[\u3040-\u30FF]", text):
         return "ja"
@@ -457,56 +207,46 @@ def detect_script_language(text: str):
     return None
 
 
-def calculate_language_confidence(results):
+def calculate_confidence(results):
 
     scores = {}
 
     for method, language in results.items():
 
-        if not language:
-            continue
-
-        weight = LANGUAGE_WEIGHTS[method]
-
-        scores[language] = (
-            scores.get(language, 0) + weight
-        )
+        if language:
+            scores[language] = (
+                scores.get(language, 0)
+                + WEIGHTS[method]
+            )
 
     if not scores:
         return None, 0
 
-    language = max(
-        scores,
-        key=scores.get
-    )
+    language = max(scores, key=scores.get)
 
-    confidence = scores[language]
-
-    return language, confidence
+    return language, scores[language]
 
 
-def analyse_website(url: str):
+# ============================================================
+# WEBSITE ANALYSIS
+# ============================================================
 
-    headers = {
-        "User-Agent": USER_AGENT
-    }
+def analyse_website(url):
 
     try:
 
         response = requests.get(
             url,
-            headers=headers,
+            headers={"User-Agent": USER_AGENT},
             timeout=REQUEST_TIMEOUT
         )
 
         response.raise_for_status()
 
-        content_type = response.headers.get(
-            "Content-Type",
-            ""
-        ).lower()
+        if "html" not in response.headers.get(
+            "Content-Type", ""
+        ).lower():
 
-        if "html" not in content_type:
             return None, 0, None, False
 
         soup = BeautifulSoup(
@@ -514,13 +254,8 @@ def analyse_website(url: str):
             "html.parser"
         )
 
-        html_language = detect_html_language(
-            soup
-        )
-
-        http_language = detect_http_language(
-            response
-        )
+        html_language = detect_html_language(soup)
+        http_language = detect_http_language(response)
 
         for element in soup([
             "script",
@@ -531,7 +266,6 @@ def analyse_website(url: str):
             "footer",
             "header"
         ]):
-
             element.decompose()
 
         text = soup.get_text(
@@ -552,9 +286,7 @@ def analyse_website(url: str):
             "script": detect_script_language(text),
         }
 
-        language, confidence = (
-            calculate_language_confidence(results)
-        )
+        language, confidence = calculate_confidence(results)
 
         cld3_language = results["cld3"]
         langdetect_language = results["langdetect"]
@@ -565,78 +297,68 @@ def analyse_website(url: str):
             and cld3_language != langdetect_language
         )
 
-        return (
-            language,
-            confidence,
-            results,
-            disagreement
-        )
+        return language, confidence, results, disagreement
 
     except Exception as error:
 
-        print(
-            f"[LANGUAGE ERROR] {url}: {error}"
-        )
+        print(f"[WEBSITE ERROR] {url}: {error}")
 
         return None, 0, None, False
 
 
 # ============================================================
-# CITATION TEMPLATE PROCESSING
+# CITATION EXTRACTION
 # ============================================================
 
 def normalize_template_name(template):
 
-    name = str(template.name).strip()
-
     return re.sub(
         r"\s+",
         " ",
-        name
+        str(template.name).strip()
     ).casefold()
 
 
-NORMALIZED_TEMPLATE_NAMES = {
-    re.sub(r"\s+", " ", name).casefold()
-    for name in SUPPORTED_CITATION_TEMPLATES
-}
+def extract_citations(wikitext):
 
+    code = mwparserfromhell.parse(wikitext)
 
-def citation_template_url(template):
+    for template in code.filter_templates():
 
-    if not template.has("url"):
-        return None
+        if normalize_template_name(template) not in SUPPORTED_TEMPLATES:
+            continue
 
-    url = str(
-        template.get("url").value
-    ).strip()
+        if template.has("lang"):
+            continue
 
-    url = url.replace("&amp;", "&")
+        if not template.has("url"):
+            continue
 
-    if not url.startswith(("http://", "https://")):
-        return None
+        url = str(
+            template.get("url").value
+        ).strip().replace("&amp;", "&")
 
-    return url
+        if url.startswith(("http://", "https://")):
+
+            yield template, url
 
 
 def citation_identifier(article, template_name, url):
 
-    raw = (
-        f"{article}|{template_name}|{url}"
-    )
+    value = f"{article}|{template_name}|{url}"
 
     return hashlib.sha1(
-        raw.encode("utf-8")
+        value.encode("utf-8")
     ).hexdigest()[:12]
 
 
 # ============================================================
-# LANGUAGE REVIEW QUEUE
+# REVIEW QUEUE
 # ============================================================
 
-def load_language_queue():
+def load_queue():
 
-    if not LANGUAGE_QUEUE_FILE.exists():
+    if not QUEUE_FILE.exists():
 
         return {
             "pending": {},
@@ -646,12 +368,7 @@ def load_language_queue():
 
     try:
 
-        with open(
-            LANGUAGE_QUEUE_FILE,
-            "r",
-            encoding="utf-8"
-        ) as file:
-
+        with open(QUEUE_FILE, encoding="utf-8") as file:
             queue = json.load(file)
 
         queue.setdefault("pending", {})
@@ -662,9 +379,7 @@ def load_language_queue():
 
     except Exception as error:
 
-        print(
-            f"[QUEUE ERROR] Could not load queue: {error}"
-        )
+        print(f"[QUEUE ERROR] {error}")
 
         return {
             "pending": {},
@@ -673,10 +388,10 @@ def load_language_queue():
         }
 
 
-def save_language_queue(queue):
+def save_queue(queue):
 
     with open(
-        LANGUAGE_QUEUE_FILE,
+        QUEUE_FILE,
         "w",
         encoding="utf-8"
     ) as file:
@@ -689,28 +404,22 @@ def save_language_queue(queue):
         )
 
 
-def add_language_review(
-    queue,
-    article,
-    citation
-):
+def add_to_review(queue, article, citation):
 
-    citation_id = citation["id"]
+    identifier = citation["id"]
 
-    if citation_id in queue["rejected"]:
+    if identifier in queue["rejected"]:
         return
 
     for section in ("pending", "overflow"):
 
-        article_data = queue[section].get(article)
+        existing = queue[section].get(article)
 
-        if article_data:
-
-            if any(
-                item["id"] == citation_id
-                for item in article_data["citations"]
-            ):
-                return
+        if existing and any(
+            item["id"] == identifier
+            for item in existing["citations"]
+        ):
+            return
 
     if (
         article in queue["pending"]
@@ -725,27 +434,17 @@ def add_language_review(
 
     destination.setdefault(
         article,
-        {
-            "citations": []
-        }
+        {"citations": []}
     )
 
-    destination[article]["citations"].append(
-        citation
-    )
+    destination[article]["citations"].append(citation)
 
 
 def fill_review_slots(queue):
 
-    available = (
-        MAX_REVIEW_ARTICLES
-        - len(queue["pending"])
-    )
+    available = MAX_REVIEW_ARTICLES - len(queue["pending"])
 
-    if available <= 0:
-        return
-
-    for article in list(queue["overflow"].keys())[:available]:
+    for article in list(queue["overflow"])[:max(0, available)]:
 
         queue["pending"][article] = (
             queue["overflow"].pop(article)
@@ -753,21 +452,23 @@ def fill_review_slots(queue):
 
 
 # ============================================================
-# MANUAL REVIEW PAGE
+# REVIEW PAGE
 # ============================================================
 
-def encode_article_title(title):
+def encode_title(title):
+
+    import base64
 
     return base64.urlsafe_b64encode(
         title.encode("utf-8")
     ).decode("ascii").rstrip("=")
 
 
-def decode_article_title(token):
+def decode_title(token):
 
-    padding = "=" * (
-        (4 - len(token) % 4) % 4
-    )
+    import base64
+
+    padding = "=" * ((4 - len(token) % 4) % 4)
 
     return base64.urlsafe_b64decode(
         token + padding
@@ -790,46 +491,34 @@ def read_review_decisions(wikitext):
             row
         )
 
-        status_match = re.search(
+        status = re.search(
             r"(?im)^\|\s*(Pending|Approved|Confirmed|Rejected)\s*$",
             row
         )
 
-        if not marker or not status_match:
-            continue
+        if marker and status:
 
-        try:
+            try:
 
-            article = decode_article_title(
-                marker.group(1)
-            )
+                article = decode_title(marker.group(1))
 
-            status = status_match.group(1).capitalize()
+                decisions[article] = status.group(1).capitalize()
 
-            decisions[article] = status
-
-        except Exception:
-            continue
+            except Exception:
+                pass
 
     return decisions
 
 
-def apply_reviewed_citations(
-    site,
-    article,
-    citations
-):
+def apply_approved_citations(site, article, citations):
 
-    page = pywikibot.Page(
-        site,
-        article
-    )
+    page = pywikibot.Page(site, article)
 
     try:
-
         original = page.get()
 
-    except (NoPageError, IsRedirectPageError):
+    except (pywikibot.exceptions.NoPageError,
+            pywikibot.exceptions.IsRedirectPageError):
 
         return False
 
@@ -837,25 +526,23 @@ def apply_reviewed_citations(
 
     modified = False
 
-    citation_templates = list(
-        code.filter_templates()
-    )
-
     for citation in citations:
 
         expected_name = citation["template"].casefold()
 
-        expected_url = citation["url"]
-
-        for template in citation_templates:
+        for template in code.filter_templates():
 
             if normalize_template_name(template) != expected_name:
                 continue
 
-            if citation_template_url(template) != expected_url:
+            if template.has("lang") or not template.has("url"):
                 continue
 
-            if template.has("lang"):
+            current_url = str(
+                template.get("url").value
+            ).strip().replace("&amp;", "&")
+
+            if current_url != citation["url"]:
                 continue
 
             template.add(
@@ -866,49 +553,38 @@ def apply_reviewed_citations(
 
             modified = True
 
+            break
+
     if modified:
-
-        page.text = str(code)
-
-        languages = sorted({
-            citation["language"]
-            for citation in citations
-        })
-
-        summary = (
-            EDIT_SUMMARY_PREFIX
-            + f"v{CITATION_BOT_VERSION} "
-            + "added reviewed citation language "
-            + f"({', '.join(languages)})"
-        )
 
         if not DRY_RUN:
 
+            page.text = str(code)
+
+            languages = sorted({
+                citation["language"]
+                for citation in citations
+            })
+
             page.save(
-                summary=summary,
+                summary=(
+                    f"v{VERSION} Bot added reviewed citation language "
+                    f"({', '.join(languages)})"
+                ),
                 minor=False,
                 botflag=True
             )
 
         else:
 
-            print(
-                f"[DRY RUN] Would apply reviewed citations "
-                f"to {article}"
-            )
+            print(f"[DRY RUN] Approved citations: {article}")
 
     return True
 
 
-def process_review_decisions(
-    site,
-    queue,
-    review_wikitext
-):
+def process_review_decisions(site, queue, wikitext):
 
-    decisions = read_review_decisions(
-        review_wikitext
-    )
+    decisions = read_review_decisions(wikitext)
 
     for article, status in decisions.items():
 
@@ -919,59 +595,43 @@ def process_review_decisions(
 
         if status in ("Approved", "Confirmed"):
 
-            print(
-                f"[APPROVED] Applying citations for {article}"
-            )
+            print(f"[APPROVED] {article}")
 
             try:
 
-                successful = apply_reviewed_citations(
+                if apply_approved_citations(
                     site,
                     article,
                     citations
-                )
-
-                if successful:
+                ):
 
                     del queue["pending"][article]
 
             except Exception as error:
 
-                print(
-                    f"[REVIEW ERROR] {article}: {error}"
-                )
+                print(f"[APPROVAL ERROR] {article}: {error}")
 
         elif status == "Rejected":
 
-            print(
-                f"[REJECTED] {article}"
+            print(f"[REJECTED] {article}")
+
+            queue["rejected"].extend(
+                citation["id"]
+                for citation in citations
             )
-
-            for citation in citations:
-
-                if citation["id"] not in queue["rejected"]:
-
-                    queue["rejected"].append(
-                        citation["id"]
-                    )
 
             del queue["pending"][article]
 
 
-def update_language_review_page(
-    site,
-    queue
-):
+def update_review_page(site, queue):
 
     page = pywikibot.Page(
         site,
-        LANGUAGE_REVIEW_PAGE
+        REVIEW_PAGE
     )
 
     lines = [
         "<!-- Citation Language Bot review page -->",
-        "<!-- Set the final column to Pending, Approved, Confirmed or Rejected. -->",
-        "<!-- Approved/Confirmed applies the suggested languages. Rejected prevents re-queueing. -->",
         '{| class="wikitable sortable"',
         "! Article",
         "! Citations awaiting review",
@@ -980,30 +640,23 @@ def update_language_review_page(
 
     for article, data in queue["pending"].items():
 
-        token = encode_article_title(
-            article
-        )
+        marker = encode_title(article)
 
         citations = []
 
         for citation in data["citations"]:
 
-            safe_url = (
-                citation["url"]
-                .replace(" ", "%20")
-                .replace("|", "%7C")
-            )
+            url = citation["url"].replace("|", "%7C")
 
             citations.append(
                 f"<code>{citation['id']}</code> "
-                f"[{safe_url} {safe_url}] "
-                f"({citation['language']}; "
-                f"{citation['confidence']}%)"
+                f"[{url} {citation['language']}] "
+                f"({citation['confidence']}%)"
             )
 
         lines.extend([
             "|-",
-            f"| [[{article}]] <!--CLB:{token}-->",
+            f"| [[{article}]] <!--CLB:{marker}-->",
             "| " + "<br>".join(citations),
             "| Pending",
         ])
@@ -1020,80 +673,62 @@ def update_language_review_page(
             old_text = ""
 
     else:
-
         old_text = ""
 
     if old_text == new_text:
         return
 
     if DRY_RUN:
-
-        print(
-            "[DRY RUN] Language review page would be updated."
-        )
-
+        print("[DRY RUN] Review page would be updated.")
         return
 
     page.text = new_text
 
     page.save(
-        summary=(
-            f"v{CITATION_BOT_VERSION} "
-            "Bot updated citation language review queue"
-        ),
+        summary=f"v{VERSION} Bot updated citation review queue",
         minor=False,
         botflag=True
     )
 
 
 # ============================================================
-# INTEGRATED CITATION-LANGUAGE PROCESSOR
+# MAIN CITATION PROCESSOR
 # ============================================================
 
-def add_citation_languages(
-    wikitext,
-    article,
-    queue
-):
+def process_page(page, queue):
 
-    if mwparserfromhell is None:
+    try:
+        original = page.get()
 
-        print(
-            "[WARNING] mwparserfromhell is unavailable."
-        )
+    except (
+        pywikibot.exceptions.NoPageError,
+        pywikibot.exceptions.IsRedirectPageError
+    ):
+        return False
 
-        return wikitext, 0, {}
-
-    code = mwparserfromhell.parse(
-        wikitext
-    )
+    code = mwparserfromhell.parse(original)
 
     modified = False
-
-    automatic_edits = {}
+    language_counts = {}
 
     for template in code.filter_templates():
 
-        template_name = normalize_template_name(
-            template
-        )
-
-        if template_name not in NORMALIZED_TEMPLATE_NAMES:
+        if normalize_template_name(template) not in SUPPORTED_TEMPLATES:
             continue
 
         if template.has("lang"):
             continue
 
-        url = citation_template_url(
-            template
-        )
+        url = None
 
-        if not url:
+        if template.has("url"):
+
+            url = str(
+                template.get("url").value
+            ).strip().replace("&amp;", "&")
+
+        if not url or not url.startswith(("http://", "https://")):
             continue
-
-        original_template_name = str(
-            template.name
-        ).strip()
 
         language, confidence, results, disagreement = (
             analyse_website(url)
@@ -1102,19 +737,15 @@ def add_citation_languages(
         if not language:
             continue
 
+        template_name = str(template.name).strip()
+
         identifier = citation_identifier(
-            article,
-            original_template_name,
+            page.title(),
+            template_name,
             url
         )
 
-        # Strong disagreement between CLD3 and langdetect
-        # prevents automatic editing.
-
-        if (
-            confidence >= AUTO_EDIT_THRESHOLD
-            and not disagreement
-        ):
+        if confidence >= AUTO_THRESHOLD and not disagreement:
 
             template.add(
                 "lang",
@@ -1124,12 +755,12 @@ def add_citation_languages(
 
             modified = True
 
-            automatic_edits[language] = (
-                automatic_edits.get(language, 0) + 1
+            language_counts[language] = (
+                language_counts.get(language, 0) + 1
             )
 
             print(
-                f"[LANGUAGE ADDED] {article}: "
+                f"[ADDED] {page.title()}: "
                 f"{language} ({confidence}%)"
             )
 
@@ -1137,216 +768,92 @@ def add_citation_languages(
 
             citation = {
                 "id": identifier,
-                "template": original_template_name,
+                "template": template_name,
                 "url": url,
                 "language": language,
                 "confidence": confidence,
-                "disagreement": disagreement,
             }
 
-            add_language_review(
+            add_to_review(
                 queue,
-                article,
+                page.title(),
                 citation
             )
 
             print(
-                f"[LANGUAGE REVIEW] {article}: "
+                f"[REVIEW] {page.title()}: "
                 f"{language} ({confidence}%)"
             )
 
         else:
 
             print(
-                f"[LANGUAGE SKIPPED] {article}: "
-                f"confidence {confidence}%"
+                f"[SKIPPED] {page.title()}: "
+                f"{confidence}% confidence"
             )
 
-    if modified:
+    if not modified:
+        return False
 
-        return str(code), sum(automatic_edits.values()), automatic_edits
+    if DRY_RUN:
 
-    return wikitext, 0, automatic_edits
+        print(f"[DRY RUN] Would edit {page.title()}")
 
+        return False
 
-# ============================================================
-# INTEGRATED PAGE PROCESSING
-# ============================================================
+    page.text = str(code)
 
-def process_page(
-    page,
-    queue
-):
-
-    try:
-
-        text = page.get()
-
-    except (NoPageError, IsRedirectPageError):
-
-        return False, "skipped"
-
-    original = text
-
-    maintenance_changes = []
-
-    # Rename Tanbihi to Marejeo
-    text, did_rename = rename_tanbihi_to_marejeo(
-        text
+    languages = ", ".join(
+        sorted(language_counts.keys())
     )
-
-    if did_rename:
-        maintenance_changes.append("renamed Tanbihi")
-
-
-    # Add Marejeo section
-    text, did_add = add_marejeo_section_if_needed(
-        text
-    )
-
-    if did_add:
-        maintenance_changes.append("added Marejeo section")
-
-
-    # Add missing-source template
-    text, did_nosrc = add_no_sources_template_at_top(
-        text
-    )
-
-    if did_nosrc:
-        maintenance_changes.append("added sources template")
-
-
-    # Wikidata image
-    item = None
-
-    if ADD_IMAGE_FROM_WIKIDATA:
-
-        item = get_wikidata_item(
-            page
-        )
-
-        text, did_img = add_image_from_wikidata(
-            text,
-            item
-        )
-
-        if did_img:
-            maintenance_changes.append("added Wikidata image")
-
-
-    # Wikidata reference
-    if ADD_REFERENCE_FROM_WIKIDATA:
-
-        text, did_reference = add_reference_from_wikidata(
-            text,
-            item
-        )
-
-        if did_reference:
-            maintenance_changes.append("added Wikidata reference")
-
-
-    # Citation-language processing is integrated here.
-    # It operates on the same page text as the maintenance functions.
-
-    text, language_count, language_edits = (
-        add_citation_languages(
-            text,
-            page.title(),
-            queue
-        )
-    )
-
-    # Save all changes together in one page edit.
-
-    if text == original:
-
-        if language_count == 0 and not maintenance_changes:
-            return False, "no change"
-
-    summary_parts = []
-
-    if maintenance_changes:
-
-        summary_parts.append(
-            "fixed references"
-        )
-
-    if language_count:
-
-        languages = ", ".join(
-            sorted(language_edits.keys())
-        )
-
-        summary_parts.append(
-            f"v{CITATION_BOT_VERSION} "
-            f"added citation language ({languages})"
-        )
 
     summary = (
-        EDIT_SUMMARY_PREFIX
-        + "; ".join(summary_parts)
+        f"{EDIT_SUMMARY} ({languages})"
     )
 
-    if not DRY_RUN:
+    page.save(
+        summary=summary,
+        minor=False,
+        botflag=True
+    )
 
-        page.text = text
-
-        page.save(
-            summary=summary,
-            minor=False,
-            botflag=True
-        )
-
-    else:
-
-        print(
-            f"[DRY RUN] Would edit {page.title()}"
-        )
-
-    if maintenance_changes or language_count:
-
-        return True, summary
-
-    return False, "review queued or no change"
+    return True
 
 
 # ============================================================
-# EXISTING PAGE GENERATOR
+# ARTICLE GENERATOR
 # ============================================================
 
-def build_pages_from_report(site):
+def build_pages(site):
 
     from pywikibot.data import api
 
-    req = api.Request(
+    request = api.Request(
         site=site,
         parameters={
             "action": "query",
             "list": "querypage",
             "qppage": "Fewestrevisions",
-            "qplimit": LIMIT
+            "qplimit": LIMIT,
         }
     )
 
-    data = req.submit()
+    data = request.submit()
 
     pages = []
 
-    for result in (
+    results = (
         data.get("query", {})
         .get("querypage", {})
         .get("results", [])
-    ):
+    )
 
-        title = result.get("title", "")
+    for result in results:
+
+        title = result.get("title")
 
         if title:
-
-            pages.append(
-                pywikibot.Page(site, title)
-            )
+            pages.append(pywikibot.Page(site, title))
 
     return pages
 
@@ -1357,33 +864,21 @@ def build_pages_from_report(site):
 
 def main():
 
-    username = os.getenv(
-        "WIKI_USERNAME",
-        "Gayle-Bot"
-    )
-
-    password = os.getenv(
-        "WIKI_PASSWORD"
-    )
-
     site = pywikibot.Site(
         SITE_CODE,
         FAMILY
     )
 
-    # Authenticate without storing credentials in the script.
-
-    if password:
+    if PASSWORD:
 
         from pywikibot.login import ClientLoginManager
 
         login_manager = ClientLoginManager(
             site=site,
-            user=username
+            user=USERNAME
         )
 
-        login_manager.password = password
-
+        login_manager.password = PASSWORD
         login_manager.login()
 
     else:
@@ -1391,35 +886,25 @@ def main():
         site.login()
 
     print(
-        f"Maintenance Bot started on {SITE_CODE}.wikipedia.org"
+        f"Citation Language Bot v{VERSION} started."
     )
 
-    # Load persistent language review queue.
-
-    queue = load_language_queue()
-
-    # Read existing manual review decisions.
+    queue = load_queue()
 
     review_page = pywikibot.Page(
         site,
-        LANGUAGE_REVIEW_PAGE
+        REVIEW_PAGE
     )
 
     if review_page.exists():
 
         try:
-
             review_text = review_page.get()
-
         except Exception:
-
             review_text = ""
 
     else:
-
         review_text = ""
-
-    # Process approvals, confirmations and rejections.
 
     process_review_decisions(
         site,
@@ -1427,91 +912,58 @@ def main():
         review_text
     )
 
-    # Fill any available review-page slots from overflow.
+    fill_review_slots(queue)
 
-    fill_review_slots(
-        queue
-    )
-
-    save_language_queue(
-        queue
-    )
-
-    # Load maintenance articles.
-
-    pages = build_pages_from_report(
-        site
-    )
-
-    if LIMIT:
-        pages = pages[:LIMIT]
+    pages = build_pages(site)
 
     print(
-        f"Loaded {len(pages)} pages."
+        f"Loaded {len(pages)} articles."
     )
 
-    done = 0
+    changed = 0
 
     for page in pages:
 
         try:
 
-            changed, status = process_page(
-                page,
-                queue
-            )
-
-            print(
-                f"{page.title()}: {status}"
-            )
-
-            if changed:
-                done += 1
-
-            # Save the queue as the bot processes articles.
-
-            save_language_queue(
-                queue
-            )
+            if process_page(page, queue):
+                changed += 1
 
         except Exception as error:
 
             print(
-                f"{page.title()}: error: {error}"
+                f"[ERROR] {page.title()}: {error}"
             )
 
-    # Transfer overflow entries into the review page.
+        save_queue(queue)
 
-    fill_review_slots(
-        queue
-    )
+        time.sleep(1)
 
-    save_language_queue(
-        queue
-    )
+    fill_review_slots(queue)
 
-    # Update the dedicated language-review page.
+    save_queue(queue)
 
-    update_language_review_page(
+    update_review_page(
         site,
         queue
     )
 
+    print("--------------------------------")
+
     print(
-        f"Finished. Changed {done} pages."
+        f"Articles edited: {changed}"
     )
 
     print(
-        f"Articles awaiting language review: "
-        f"{len(queue['pending'])}"
+        f"Awaiting review: {len(queue['pending'])}"
     )
 
     print(
-        f"Articles in overflow queue: "
-        f"{len(queue['overflow'])}"
+        f"Overflow articles: {len(queue['overflow'])}"
     )
+
+    print("Bot completed.")
 
 
 if __name__ == "__main__":
-
     main()
