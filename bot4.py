@@ -16,7 +16,7 @@ login_manager.login()
 
 # Get articles created within the previous 3 days
 now = datetime.now(timezone.utc)
-cutoff = now - timedelta(days=10)
+cutoff = now - timedelta(days=31)
 
 params = {
     "action": "query",
