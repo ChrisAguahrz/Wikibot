@@ -1,3 +1,4 @@
+
 import os
 import re
 import pywikibot
@@ -6,9 +7,6 @@ from pywikibot.login import ClientLoginManager
 
 username = os.getenv('WIKI_USERNAME', 'Gayle-Bot')
 password = os.getenv('WIKI_PASSWORD', 'MaintBot@ps2kuijk7vaoinj58lof543cg4nhhs8o')
-
-if not password:
-    raise RuntimeError("Set WIKI_PASSWORD first.")
 
 site = pywikibot.Site("sw", "wikipedia")
 
@@ -47,7 +45,6 @@ while True:
 
 print(f"Loaded {len(pages)} new articles.")
 
-# Citation template replacements
 replacements = {
     "{{Cite web": "{{Rejea tovuti",
     "{{Cite journal": "{{Rejea jarida",
@@ -57,6 +54,11 @@ replacements = {
 
 for page in pages.values():
     try:
+        # Never edit redirects
+        if page.isRedirectPage():
+            print(f"Skipped redirect: {page.title()}")
+            continue
+
         text = page.text
         newtext = text
         count = 0
