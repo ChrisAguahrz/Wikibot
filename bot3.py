@@ -13,7 +13,7 @@ login_manager = ClientLoginManager(site=site, user=username)
 login_manager.password = password
 login_manager.login()
 
-start = "D"
+start = "A"
 
 gen = pagegenerators.AllpagesPageGenerator(start=start, namespace=0, site=site)
 
