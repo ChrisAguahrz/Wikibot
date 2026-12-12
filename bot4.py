@@ -1,4 +1,3 @@
-
 import os
 import re
 import pywikibot
@@ -6,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pywikibot.login import ClientLoginManager
 
 username = os.getenv('WIKI_USERNAME', 'Gayle-Bot')
-password = os.getenv('WIKI_PASSWORD', 'CountryBot@it3ipj55bu65vg6vjq57i8dq4olhsrp2')
+password = os.getenv('WIKI_PASSWORD', 'MaintBot@ps2kuijk7vaoinj58lof543cg4nhhs8o')
 
 if not password:
     raise RuntimeError("Set WIKI_PASSWORD first.")
